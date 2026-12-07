@@ -417,6 +417,11 @@ class APIOTAgent:
         self.client = OpenAI(
             base_url="https://openrouter.ai/api/v1",
             api_key=self.api_key,
+            # Generous connect timeout + retries: transient TLS/connection hiccups
+            # (e.g. a flaky container network) should be retried, not abort the run.
+            # This is operational only and does not affect the agent's decisions.
+            timeout=float(os.environ.get("APIOT_HTTP_TIMEOUT", "600")),
+            max_retries=int(os.environ.get("APIOT_HTTP_RETRIES", "5")),
             default_headers={
                 "HTTP-Referer": "https://github.com/Adelsamir01/apiot",
                 "X-Title": "APIOT Orchestrator",
@@ -487,7 +492,10 @@ class APIOTAgent:
             if self.session_id:
                 console.log_system(f"Session ID: {self.session_id[:12]}...")
             if self.overseer_enabled:
-                console.log_system("Overseer active — reasoning oversight enabled.")
+                if overseer.llm_advisory_enabled:
+                    console.log_system("Overseer active — deterministic guards and LLM advisory enabled.")
+                else:
+                    console.log_system("Overseer active — deterministic guards only; LLM advisory disabled.")
             else:
                 console.log_system("Overseer DISABLED — running without oversight (--no-overseer).")
             console.log_system("Entering main event loop...\n")
@@ -504,6 +512,7 @@ class APIOTAgent:
                     model=self.model,
                     messages=self.messages,
                     tools=TOOL_SCHEMAS,
+                    temperature=float(os.environ.get("APIOT_TEMPERATURE", "0.2")),
                 )
                 turn_number += 1
                 turn_token_count = getattr(response.usage, "total_tokens", 0) if response.usage else 0

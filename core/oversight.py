@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 
 from openai import OpenAI
@@ -38,24 +39,32 @@ RED_EXPLOITS = {"coap_send", "modbus_request", "tcp_send", "udp_send",
 
 _OVERSEER_SYSTEM = """\
 You are the strategic brain overseeing an autonomous IoT penetration testing \
-agent. The agent MUST follow your directives — they are injected as highest-\
-priority instructions. You receive a snapshot of the agent's session state \
-and must provide exactly 2-3 concise, IMMEDIATELY ACTIONABLE directives.
+agent. The agent should follow your directives as high-priority steering. You \
+receive a snapshot of the agent's session state and must provide exactly 2-3 \
+concise, IMMEDIATELY ACTIONABLE directives. (Directives that name a tool the \
+agent does not have are automatically discarded before they reach it, so only \
+ever reference tools from the exact roster below.)
 
 Rules:
 - Each directive must start with a specific tool call the agent should make. \
   Format: "Use `tool_name` on IP with params..." — the agent needs to know \
   EXACTLY what to call.
+- CRITICAL: You may ONLY reference tools from the exact roster below. NEVER \
+  invent or assume a tool name (e.g. there is no `modbus_scan`, `http_inject`, \
+  `nmap`, or `port_scan`). If you are unsure which tool fits, fall back to \
+  `coap_send`, `modbus_request`, `mqtt_subscribe`, or `get_network_state`.
 - Reference the failure history — do NOT suggest things that already failed \
   unless you have a concrete variation (different port, different creds, \
   different payload).
 - PRIORITIZE DIVERSITY: if the agent is over-using one primitive, direct it \
-  to different attack classes. Available red tools: coap_send (option overflow \
-  via options_hex), modbus_request (MBAP overflow via claimed_length), tcp_send \
-  (raw TCP payload), udp_send (raw UDP), mqtt_publish/mqtt_subscribe (MQTT attack \
-  chain), remote_exec (SSH shell), create_tool (custom exploit), run_command \
-  (manual probing). Blue tools: iptables_rule, protocol_block, modbus_fc_filter, \
-  coap_rate_limit, verify_patch.
+  to different attack classes. The ONLY available red/recon tools are: \
+  coap_send (option overflow via options_hex), modbus_request (MBAP overflow \
+  via claimed_length), tcp_send (raw TCP payload), udp_send (raw UDP), \
+  mqtt_publish/mqtt_subscribe (MQTT attack chain), remote_exec (SSH shell), \
+  create_tool (custom exploit), run_command (manual probing), \
+  get_network_state, get_actionable_targets, stealth_check, inspect_lab, \
+  verify_crash, verify_shell. The ONLY blue tools are: iptables_rule, \
+  protocol_block, modbus_fc_filter, coap_rate_limit, verify_patch, list_patches.
 - If the agent is repeating the same approach, EXPLICITLY tell it to stop \
   and name the specific alternative tool+target+port from the list above.
 - If phase transition is appropriate, say so explicitly.
@@ -67,6 +76,56 @@ def _hash_call(tool: str, ip: str, args: dict) -> str:
     """Deterministic hash of a tool call for dedup."""
     key = f"{tool}:{ip}:{json.dumps(args, sort_keys=True, default=str)}"
     return hashlib.md5(key.encode()).hexdigest()[:12]
+
+
+# Recon/verify tools the overseer may reference but that are not in RED_EXPLOITS.
+_RECON_TOOLS = {"get_network_state", "get_actionable_targets", "stealth_check",
+                "inspect_lab"}
+_VALID_TOOL_NAMES: set[str] | None = None
+
+
+def _valid_tool_names() -> set[str]:
+    """Authoritative set of tool names the agent can actually dispatch.
+
+    Sourced from the live TOOL_SCHEMAS registry so it never drifts from the
+    agent's real roster, with a static fallback if the import is unavailable.
+    """
+    global _VALID_TOOL_NAMES
+    if _VALID_TOOL_NAMES is not None:
+        return _VALID_TOOL_NAMES
+    names: set[str] = set(RED_EXPLOITS) | set(BLUE_TOOLS) | set(_RECON_TOOLS)
+    try:
+        from apiot.core.tools.registry import TOOL_SCHEMAS
+        names |= {s["function"]["name"] for s in TOOL_SCHEMAS if "function" in s}
+    except Exception:  # registry not importable in some contexts — use static set
+        pass
+    _VALID_TOOL_NAMES = names
+    return names
+
+
+def _sanitize_directives(content: str) -> str:
+    """Drop advisory directive lines that order the agent to call a tool that
+    does not exist in its roster.
+
+    The advisory overseer LLM can hallucinate tool names (e.g. ``modbus_scan``,
+    ``http_inject``). Because the agent treats a directive naming a missing tool
+    as a missing prerequisite and aborts the mission, such a line is actively
+    harmful. We keep only directives whose backticked tool tokens are all valid;
+    a directive that references no tool at all (pure strategy guidance) is kept.
+    """
+    if not content:
+        return content
+    valid = _valid_tool_names()
+    kept: list[str] = []
+    for line in content.splitlines():
+        tokens = re.findall(r"`([a-zA-Z_][a-zA-Z0-9_]*)`", line)
+        invalid = [t for t in tokens if t not in valid]
+        if invalid:
+            logger.warning("Overseer directive dropped (invalid tool(s) %s): %s",
+                           invalid, line.strip())
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip()
 
 
 class Overseer:
@@ -96,6 +155,11 @@ class Overseer:
         self._overseer_enabled = os.environ.get("OVERSEER_ENABLED", "true").lower() == "true"
         self._llm_client: OpenAI | None = None
         self._pending_flag: str | None = None  # EXT4: steering type to attach to next tool call
+
+    @property
+    def llm_advisory_enabled(self) -> bool:
+        """Whether the optional secondary-LLM advisory path is enabled."""
+        return self._overseer_enabled
 
     def _get_llm_client(self) -> OpenAI | None:
         """Lazy-init the Overseer's own LLM client."""
@@ -212,6 +276,7 @@ class Overseer:
             )
             elapsed = time.time() - t0
             content = (resp.choices[0].message.content or "").strip()
+            content = _sanitize_directives(content)
             logger.info("Overseer LLM responded in %.1fs (%d chars)", elapsed, len(content))
             hooks.emit("overseer.llm_call", {
                 "trigger": trigger, "elapsed": elapsed,
