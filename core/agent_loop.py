@@ -278,8 +278,20 @@ def cmd_verify_patch(target_ip: str, protocol: str, port: int,
                      payload_hex: str) -> dict:
     """Replay raw payload and confirm patch holds (target survives)."""
     from apiot.core.verifier_blue import replay_attack, verify_patch_holds, mark_remediated
+    from apiot.toolkit import verifier as _verifier
+    # The red-team crash may still be inside the device's watchdog-reboot window.
+    # Wait for the device to come back up before replaying, so we test whether the
+    # RULE blocks the replay rather than whether the device happened to finish
+    # rebooting. A failed rule still re-crashes the device on replay below, so this
+    # cannot mask a bad rule; it only removes the false negative where a good rule
+    # is blamed for a device that had not yet rebooted.
+    _recover_deadline = time.time() + 75.0
+    while time.time() < _recover_deadline:
+        if _verifier.verify_crash(target_ip, known_ports=[port], timeout=5.0)["status"] == "alive":
+            break
+        time.sleep(3.0)
     replay_result = replay_attack(target_ip, protocol, port, payload_hex)
-    patch_result = verify_patch_holds(target_ip)
+    patch_result = verify_patch_holds(target_ip, known_ports=[port])
 
     if patch_result["patch_holds"]:
         vuln_id = hashlib.md5(f"{target_ip}:{protocol}:{port}:patched".encode()).hexdigest()[:12]
